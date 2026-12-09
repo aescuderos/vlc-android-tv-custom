@@ -23,6 +23,7 @@
 package org.videolan.television.ui
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.view.View
 import androidx.core.content.ContextCompat
@@ -30,6 +31,13 @@ import androidx.leanback.app.BackgroundManager
 import androidx.leanback.app.BrowseSupportFragment
 import androidx.leanback.widget.*
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import org.videolan.medialibrary.MLServiceLocator
 import org.videolan.libvlc.util.AndroidUtil
 import org.videolan.medialibrary.interfaces.Medialibrary
 import org.videolan.medialibrary.interfaces.media.MediaWrapper
@@ -53,6 +61,7 @@ import org.videolan.vlc.reloadLibrary
 import org.videolan.vlc.util.Permissions
 
 private const val TAG = "VLC/MainTvFragment"
+private const val FAVORITES_ROW_ID = 100L
 
 class MainTvFragment : BrowseSupportFragment(), OnItemViewSelectedListener, OnItemViewClickedListener,
         View.OnClickListener {
@@ -77,6 +86,9 @@ class MainTvFragment : BrowseSupportFragment(), OnItemViewSelectedListener, OnIt
     private lateinit var audioRow: ListRow
     private lateinit var historyRow: ListRow
     private lateinit var playlistRow: ListRow
+    private val favoriteRows = LinkedHashMap<String, ListRow>()
+    private var favoriteRowList: List<ListRow> = emptyList()
+    private var nextFavoriteId = FAVORITES_ROW_ID
     private lateinit var browsersRow: ListRow
     private lateinit var miscRow: ListRow
 
@@ -87,7 +99,7 @@ class MainTvFragment : BrowseSupportFragment(), OnItemViewSelectedListener, OnIt
     private var displayRecentlyAdded = false
     private var selectedItem: Any? = null
 
-    private var lines: Int = 7
+    private var lines: Int = 2
     private var loadedLines = ArrayList<Long>()
 
     internal lateinit var model: MainTvModel
@@ -118,27 +130,22 @@ class MainTvFragment : BrowseSupportFragment(), OnItemViewSelectedListener, OnIt
         nowPlayingAdapter = ArrayObjectAdapter(CardPresenter(ctx))
         val nowPlayingHeader = HeaderItem(HEADER_NOW_PLAYING, getString(R.string.music_now_playing))
         nowPlayingRow = ListRow(nowPlayingHeader, nowPlayingAdapter)
-        rowsAdapter.add(nowPlayingRow)
         //Recently played
         recentlyPlayedAdapter = ArrayObjectAdapter(MetadataCardPresenter(ctx))
         val recentlyPlayedHeader = HeaderItem(HEADER_RECENTLY_PLAYED, getString(R.string.recently_played))
         recentlyPlayedRow = ListRow(recentlyPlayedHeader, recentlyPlayedAdapter)
-        rowsAdapter.add(recentlyPlayedRow)
         //Recently added
         recentlyAddedAdapter = ArrayObjectAdapter(MetadataCardPresenter(ctx))
         val recentlyAddedHeader = HeaderItem(HEADER_RECENTLY_ADDED, getString(R.string.recently_added))
         recentlyAdddedRow = ListRow(recentlyAddedHeader, recentlyAddedAdapter)
-        rowsAdapter.add(recentlyAdddedRow)
         // Video
         videoAdapter = ArrayObjectAdapter(CardPresenter(ctx))
         val videoHeader = HeaderItem(0, getString(R.string.video))
         videoRow = ListRow(videoHeader, videoAdapter)
-        rowsAdapter.add(videoRow)
         // Audio
         categoriesAdapter = ArrayObjectAdapter(CardPresenter(ctx))
         val musicHeader = HeaderItem(HEADER_CATEGORIES, getString(R.string.audio))
         audioRow = ListRow(musicHeader, categoriesAdapter)
-        rowsAdapter.add(audioRow)
         //History
 
         // Playlists
@@ -151,7 +158,6 @@ class MainTvFragment : BrowseSupportFragment(), OnItemViewSelectedListener, OnIt
         browserAdapter = ArrayObjectAdapter(CardPresenter(ctx))
         val browserHeader = HeaderItem(HEADER_NETWORK, getString(R.string.browsing))
         browsersRow = ListRow(browserHeader, browserAdapter)
-        rowsAdapter.add(browsersRow)
         //Misc. section
         otherAdapter = ArrayObjectAdapter(GenericCardPresenter(ctx))
         val miscHeader = HeaderItem(HEADER_MISC, getString(R.string.other))
@@ -165,12 +171,13 @@ class MainTvFragment : BrowseSupportFragment(), OnItemViewSelectedListener, OnIt
 //        }
         manageDonationVisibility(donateCard)
         miscRow = ListRow(miscHeader, otherAdapter)
-        rowsAdapter.add(miscRow)
 
         historyAdapter = ArrayObjectAdapter(CardPresenter(requireActivity(), fromHistory = true))
         val historyHeader = HeaderItem(HEADER_HISTORY, getString(R.string.history))
         historyRow = ListRow(historyHeader, historyAdapter)
 
+        rowsAdapter.add(browsersRow)
+        rowsAdapter.add(miscRow)
         adapter = rowsAdapter
         onItemViewClickedListener = this
         onItemViewSelectedListener = this
@@ -186,33 +193,19 @@ class MainTvFragment : BrowseSupportFragment(), OnItemViewSelectedListener, OnIt
 
     private fun registerDatasets() {
         model.browsers.observe(requireActivity()) {
-            browserAdapter.setItems(it, diffCallback)
+            val (favs, others) = it.partition { item -> (item as? MediaWrapper)?.hasFlag(FAVORITE_FLAG) == true }
+            browserAdapter.setItems(others, diffCallback)
+            val uris = favs.mapNotNull { f -> (f as? MediaWrapper)?.uri?.toString() }.toSet()
+            favoriteRows.keys.retainAll(uris)
+            favoriteRowList = favs.filterIsInstance<MediaWrapper>().map { fav ->
+                val row = favoriteRows.getOrPut(fav.uri.toString()) {
+                    ListRow(HeaderItem(nextFavoriteId++, fav.title), ArrayObjectAdapter(CardPresenter(requireActivity())))
+                }
+                loadFavoriteContent(fav, row.adapter as ArrayObjectAdapter)
+                row
+            }
+            resetLines()
             addAndCheckLoadedLines(HEADER_NETWORK)
-        }
-        model.audioCategories.observe(requireActivity()) {
-            categoriesAdapter.setItems(it.toList(), diffCallback)
-            addAndCheckLoadedLines(HEADER_CATEGORIES)
-        }
-        model.videos.observe(requireActivity()) {
-            videoAdapter.setItems(it, diffCallback)
-            addAndCheckLoadedLines(HEADER_VIDEO)
-        }
-        model.nowPlaying.observe(requireActivity()) {
-            displayNowPlaying = it.isNotEmpty()
-            nowPlayingAdapter.setItems(it, diffCallback)
-            addAndCheckLoadedLines(HEADER_NOW_PLAYING)
-        }
-        model.recentlyPlayed.observe(requireActivity()) {
-            displayRecentlyPlayed = it.isNotEmpty()
-            recentlyPlayedAdapter.setItems(it, metadataDiffCallback)
-            resetLines()
-            addAndCheckLoadedLines(HEADER_RECENTLY_PLAYED)
-        }
-        model.recentlyAdded.observe(requireActivity()) {
-            displayRecentlyAdded = it.isNotEmpty()
-            recentlyAddedAdapter.setItems(it, metadataDiffCallback)
-            resetLines()
-            addAndCheckLoadedLines(HEADER_RECENTLY_ADDED)
         }
         model.history.observe(requireActivity()) {
             displayHistory = it.isNotEmpty()
@@ -223,13 +216,6 @@ class MainTvFragment : BrowseSupportFragment(), OnItemViewSelectedListener, OnIt
             addAndCheckLoadedLines(HEADER_HISTORY)
         }
 
-        model.playlist.observe(requireActivity()) {
-            displayPlaylist = it.isNotEmpty()
-            playlistAdapter.setItems(it, diffCallback)
-            resetLines()
-            addAndCheckLoadedLines(HEADER_PLAYLISTS)
-
-        }
     }
 
     /**
@@ -245,16 +231,8 @@ class MainTvFragment : BrowseSupportFragment(), OnItemViewSelectedListener, OnIt
     }
 
     private fun resetLines() {
-        val adapters = listOf(nowPlayingRow, recentlyPlayedRow, recentlyAdddedRow, videoRow, audioRow, playlistRow, historyRow, browsersRow, miscRow).filter {
-            when {
-                !displayRecentlyPlayed && it == recentlyPlayedRow -> false
-                !displayRecentlyAdded && it == recentlyAdddedRow -> false
-                !displayHistory && it == historyRow -> false
-                !displayPlaylist && it == playlistRow -> false
-                !displayNowPlaying && it == nowPlayingRow -> false
-                else -> true
-            }
-
+        val adapters = (listOf(historyRow) + favoriteRowList + listOf(browsersRow, miscRow)).filter {
+            !(!displayHistory && it == historyRow)
         }
         var needToRefresh = false
         if (adapters.size != rowsAdapter.size()) needToRefresh = true else
@@ -265,6 +243,35 @@ class MainTvFragment : BrowseSupportFragment(), OnItemViewSelectedListener, OnIt
                 }
             }
         if (needToRefresh) rowsAdapter.setItems(adapters, TvUtil.listDiffCallback)
+    }
+
+    private val favoriteJobs = HashMap<String, Job>()
+
+    private fun loadFavoriteContent(fav: MediaWrapper, adapter: ArrayObjectAdapter) {
+        favoriteJobs[fav.uri.toString()]?.cancel()
+        favoriteJobs[fav.uri.toString()] = lifecycleScope.launch {
+            val dir = if (fav.uri.scheme == "file") fav.uri.path?.let { File(it) } else null
+            // El disco lento puede tardar en responder: reintenta el listado unos segundos
+            var files = withContext(Dispatchers.IO) { dir?.listFiles() }
+            var attempts = 0
+            while (dir != null && files.isNullOrEmpty() && attempts++ < 15) {
+                if (attempts == 1) adapter.setItems(listOf(fav), diffCallback)
+                delay(2000L)
+                files = withContext(Dispatchers.IO) { dir.listFiles() }
+            }
+            val items = withContext(Dispatchers.IO) {
+                val children = files?.filter { !it.name.startsWith(".") }
+                    ?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
+                    ?.mapNotNull { f ->
+                        MLServiceLocator.getAbstractMediaWrapper(Uri.fromFile(f)).takeIf {
+                            if (f.isDirectory) { it.type = MediaWrapper.TYPE_DIR; true }
+                            else it.type == MediaWrapper.TYPE_VIDEO || it.type == MediaWrapper.TYPE_AUDIO
+                        }
+                    }
+                if (children.isNullOrEmpty()) listOf(fav) else children
+            }
+            adapter.setItems(items, diffCallback)
+        }
     }
 
     override fun onStart() {

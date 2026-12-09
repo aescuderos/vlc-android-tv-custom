@@ -78,6 +78,9 @@ class MainTvModel(app: Application) : AndroidViewModel(app), Medialibrary.OnMedi
     private val browserFavRepository = BrowserFavRepository.getInstance(context)
     private val mediaMetadataRepository = MediaMetadataRepository.getInstance(context)
     private var updatedFavoriteList: List<MediaWrapper> = listOf()
+    // Discos lentos: los favoritos se re-evalúan hasta que su carpeta exista
+    private var rawFavorites: List<BrowserFav> = listOf()
+    private var favoriteRetries = 0
     var showHistory = false
         private set
     // LiveData
@@ -105,7 +108,8 @@ class MainTvModel(app: Application) : AndroidViewModel(app), Medialibrary.OnMedi
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val favObserver = Observer<List<BrowserFav>> { list ->
-        updatedFavoriteList = convertFavorites(list)
+        rawFavorites = list
+        favoriteRetries = 0
         if (!updateActor.isClosedForSend) updateActor.trySend(Unit)
     }
 
@@ -230,6 +234,14 @@ class MainTvModel(app: Application) : AndroidViewModel(app), Medialibrary.OnMedi
 
     private suspend fun updateBrowsers() {
         val list = mutableListOf<MediaLibraryItem>()
+        val favs = rawFavorites
+        updatedFavoriteList = withContext(Dispatchers.IO) { convertFavorites(favs) }
+        if (updatedFavoriteList.size < favs.size) {
+            if (favoriteRetries++ < 45) viewModelScope.launch {
+                delay(2000L)
+                if (!updateActor.isClosedForSend) updateActor.trySend(Unit)
+            }
+        } else favoriteRetries = 0
         updatedFavoriteList.forEach {
             it.description = it.uri.scheme
             it.addFlags(FAVORITE_FLAG)

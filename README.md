@@ -1,3 +1,13 @@
+> **Custom Android TV build.** Branch `tv-custom` is based on tag `3.5.4` and changes
+> only the Android TV home screen:
+> - Simplified menu: History, one row per favourite folder (showing its contents), Browse and Other.
+> - Favourite folders on slow external drives are re-checked every 2 s (up to 90 s) and their
+>   listing is retried, so they appear once the drive is ready.
+> - New orange banner and launcher icon.
+>
+> Build: `GRADLE_ABI=armeabi-v7a gradle :application:app:assembleRelease` (JDK 17, Gradle 7.4),
+> then sign with your own key. VLC is licensed under GPLv2+; see `COPYING`.
+
 # VLC for Android
 
 This is the official **Android** port of [VLC](https://videolan.org/vlc/).
